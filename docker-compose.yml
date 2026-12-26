@@ -1,0 +1,95 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-ndr_rescue}
+      POSTGRES_USER: ${POSTGRES_USER:-ndr_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ndr_change_me}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-ndr_user} -d ${POSTGRES_DB:-ndr_rescue}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  api:
+    build: .
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-ndr_user}:${POSTGRES_PASSWORD:-ndr_change_me}@postgres:5432/${POSTGRES_DB:-ndr_rescue}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    expose:
+      - "8000"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  streamlit_chat:
+    build: .
+    restart: unless-stopped
+    environment:
+      API_BASE_URL: http://api:8000
+    depends_on:
+      api:
+        condition: service_healthy
+    command:
+      [
+        "streamlit",
+        "run",
+        "frontend/customer_chat.py",
+        "--server.port=8501",
+        "--server.address=0.0.0.0",
+        "--server.baseUrlPath=/chat",
+        "--server.headless=true",
+      ]
+    expose:
+      - "8501"
+
+  streamlit_ops:
+    build: .
+    restart: unless-stopped
+    environment:
+      API_BASE_URL: http://api:8000
+    depends_on:
+      api:
+        condition: service_healthy
+    command:
+      [
+        "streamlit",
+        "run",
+        "frontend/ops_dashboard.py",
+        "--server.port=8502",
+        "--server.address=0.0.0.0",
+        "--server.headless=true",
+      ]
+    expose:
+      - "8502"
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/aws/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - api
+      - streamlit_chat
+      - streamlit_ops
+
+volumes:
+  pgdata:
+  caddy_data:
+  caddy_config:

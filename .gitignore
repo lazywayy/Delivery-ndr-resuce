@@ -1,0 +1,53 @@
+# Environments
+.venv/
+venv/
+env/
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Databases
+*.db
+*.sqlite
+*.sqlite3
+
+# Logs & reports
+logs/
+*.log
+eval_results.json
+eval_report.json
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Secrets and credentials
+*.pem
+*.key
+*.secret
+secrets/
+credentials.json
+
+# Environment and deployment secrets
+.env.local
+.env.production
+
+# Build artifacts
+dist/
+build/
+.coverage
+htmlcov/
+
+# Unverified pilot data
+pilot_pack/

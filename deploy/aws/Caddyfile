@@ -1,0 +1,23 @@
+# Replace :80 with your domain name (e.g. ndr.example.com) to enable automatic Let's Encrypt HTTPS.
+:80 {
+    encode gzip
+
+    handle /api/* {
+        reverse_proxy api:8000
+    }
+    handle /health {
+        reverse_proxy api:8000
+    }
+    handle /docs* {
+        reverse_proxy api:8000
+    }
+    handle /openapi.json {
+        reverse_proxy api:8000
+    }
+    handle /chat* {
+        reverse_proxy streamlit_chat:8501
+    }
+    handle {
+        reverse_proxy streamlit_ops:8502
+    }
+}
