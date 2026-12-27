@@ -15,8 +15,9 @@ RUN pip install --upgrade pip && pip install -r requirements.txt
 COPY backend ./backend
 COPY frontend ./frontend
 COPY evals ./evals
-COPY pilot_pack ./pilot_pack
 COPY docs ./docs
+COPY migrations ./migrations
+COPY alembic.ini ./alembic.ini
 
 EXPOSE 8000 8501 8502
 

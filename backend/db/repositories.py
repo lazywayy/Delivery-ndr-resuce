@@ -30,6 +30,7 @@ def payload_fingerprint(payload: dict[str, Any]) -> str:
 
 def record_timeline(
     db: Session,
+    company_id: str,
     awb: str,
     event_type: str,
     detail: str,
@@ -37,6 +38,7 @@ def record_timeline(
     meta: dict[str, Any] | None = None,
 ) -> TimelineEvent:
     ev = TimelineEvent(
+        company_id=company_id,
         awb=awb,
         event_type=event_type,
         detail=detail,
@@ -50,6 +52,7 @@ def record_timeline(
 
 def record_audit(
     db: Session,
+    company_id: str,
     method: str,
     path: str,
     status_code: int | None,
@@ -59,6 +62,7 @@ def record_audit(
     duration_ms: float,
 ) -> TMSAuditLog:
     row = TMSAuditLog(
+        company_id=company_id,
         method=method,
         path=path,
         status_code=status_code,
@@ -75,6 +79,7 @@ def record_audit(
 def get_or_create_idempotency_record(
     db: Session,
     *,
+    company_id: str,
     awb: str,
     conversation_id: str | None,
     action_type: str,
@@ -84,6 +89,7 @@ def get_or_create_idempotency_record(
     fp = payload_fingerprint(payload)
     existing = db.execute(
         select(IdempotencyRecord).where(
+            IdempotencyRecord.company_id == company_id,
             IdempotencyRecord.conversation_id == conversation_id,
             IdempotencyRecord.action_type == action_type,
             IdempotencyRecord.payload_fingerprint == fp,
@@ -94,12 +100,13 @@ def get_or_create_idempotency_record(
         return existing, existing.status == "succeeded"
 
     rec = IdempotencyRecord(
+        company_id=company_id,
         idempotency_key=str(uuid.uuid4()),
         awb=awb,
         conversation_id=conversation_id,
         action_type=action_type,
         payload_fingerprint=fp,
-        status="pending",
+        status="new",
         request_payload=redact_dict(payload),
     )
     db.add(rec)
@@ -110,6 +117,7 @@ def get_or_create_idempotency_record(
 def list_shipments(
     db: Session,
     *,
+    company_id: str,
     search: str | None = None,
     status: str | None = None,
     brand: str | None = None,
@@ -117,7 +125,7 @@ def list_shipments(
     limit: int = 100,
     offset: int = 0,
 ) -> tuple[list[dict[str, Any]], int]:
-    stmt = select(Shipment)
+    stmt = select(Shipment).where(Shipment.company_id == company_id)
     if search:
         like = f"%{search.strip()}%"
         stmt = stmt.where(
@@ -134,7 +142,10 @@ def list_shipments(
     if brand and brand != "all":
         stmt = stmt.where(Shipment.brand == brand)
     if reason_code and reason_code != "all":
-        sub = select(NDREvent.awb).where(NDREvent.reason_code == reason_code)
+        sub = select(NDREvent.awb).where(
+            NDREvent.company_id == company_id,
+            NDREvent.reason_code == reason_code,
+        )
         stmt = stmt.where(Shipment.awb.in_(sub))
 
     total = db.execute(select(func.count()).select_from(stmt.subquery())).scalar_one()
@@ -143,11 +154,17 @@ def list_shipments(
     results: list[dict[str, Any]] = []
     for s in rows:
         latest_ndr = db.execute(
-            select(NDREvent).where(NDREvent.awb == s.awb).order_by(NDREvent.created_at.desc()).limit(1)
+            select(NDREvent).where(
+                NDREvent.company_id == company_id,
+                NDREvent.awb == s.awb,
+            ).order_by(NDREvent.created_at.desc()).limit(1)
         ).scalar_one_or_none()
         latest_conv = db.execute(
             select(Conversation)
-            .where(Conversation.awb == s.awb)
+            .where(
+                Conversation.company_id == company_id,
+                Conversation.awb == s.awb,
+            )
             .order_by(Conversation.updated_at.desc())
             .limit(1)
         ).scalar_one_or_none()
@@ -180,17 +197,17 @@ def list_shipments(
     return results, total
 
 
-def compute_metrics(db: Session) -> dict[str, Any]:
+def compute_metrics(db: Session, *, company_id: str) -> dict[str, Any]:
     """Compute real database-backed operational & cost KPIs."""
-    total_shipments = db.execute(select(func.count(Shipment.awb))).scalar_one()
+    total_shipments = db.execute(select(func.count(Shipment.awb)).where(Shipment.company_id == company_id)).scalar_one()
     total_convs = db.execute(
-        select(func.count(Conversation.id)).where(Conversation.is_eval.is_(False))
+        select(func.count(Conversation.id)).where(Conversation.company_id == company_id, Conversation.is_eval.is_(False))
     ).scalar_one()
 
     rescued_outcomes = {"rescued_reattempt", "rescued_address", "rescued_prepaid"}
     outcome_rows = db.execute(
         select(Conversation.outcome, func.count(Conversation.id))
-        .where(Conversation.is_eval.is_(False))
+        .where(Conversation.company_id == company_id, Conversation.is_eval.is_(False))
         .group_by(Conversation.outcome)
     ).all()
     outcome_counts = {k: v for k, v in outcome_rows}
@@ -203,12 +220,14 @@ def compute_metrics(db: Session) -> dict[str, Any]:
 
     total_cost = db.execute(
         select(func.coalesce(func.sum(Conversation.estimated_cost_inr), 0.0)).where(
-            Conversation.is_eval.is_(False)
+            Conversation.company_id == company_id,
+            Conversation.is_eval.is_(False),
         )
     ).scalar_one()
 
     takeover_count = db.execute(
         select(func.count(Conversation.id)).where(
+            Conversation.company_id == company_id,
             Conversation.is_eval.is_(False), Conversation.human_takeover.is_(True)
         )
     ).scalar_one()
@@ -216,6 +235,7 @@ def compute_metrics(db: Session) -> dict[str, Any]:
     # Median & average resolution time in minutes for resolved conversations
     resolved_rows = db.execute(
         select(Conversation.created_at, Conversation.resolved_at).where(
+            Conversation.company_id == company_id,
             Conversation.is_eval.is_(False), Conversation.resolved_at.is_not(None)
         )
     ).all()
@@ -239,7 +259,7 @@ def compute_metrics(db: Session) -> dict[str, Any]:
     # Language distribution
     lang_rows = db.execute(
         select(Conversation.language, func.count(Conversation.id))
-        .where(Conversation.is_eval.is_(False))
+        .where(Conversation.company_id == company_id, Conversation.is_eval.is_(False))
         .group_by(Conversation.language)
     ).all()
     language_breakdown = {k: v for k, v in lang_rows}
@@ -247,27 +267,39 @@ def compute_metrics(db: Session) -> dict[str, Any]:
     # AI vs Human resolution breakdown
     actor_rows = db.execute(
         select(Conversation.resolved_by, func.count(Conversation.id))
-        .where(Conversation.is_eval.is_(False), Conversation.resolved_by.is_not(None))
+        .where(Conversation.company_id == company_id,
+            Conversation.is_eval.is_(False), Conversation.resolved_by.is_not(None))
         .group_by(Conversation.resolved_by)
     ).all()
     resolved_by_breakdown = {k: v for k, v in actor_rows}
 
     # Per-reason breakdown
     reason_rows = db.execute(
-        select(NDREvent.reason_code, func.count(NDREvent.ndr_id)).group_by(NDREvent.reason_code)
+        select(NDREvent.reason_code, func.count(NDREvent.ndr_id))
+        .where(NDREvent.company_id == company_id)
+        .group_by(NDREvent.reason_code)
     ).all()
     reason_counts = {k: v for k, v in reason_rows}
 
     # Per-brand breakdown
     brand_rows = db.execute(
-        select(Shipment.brand, func.count(Shipment.awb)).group_by(Shipment.brand)
+        select(Shipment.brand, func.count(Shipment.awb))
+        .where(Shipment.company_id == company_id)
+        .group_by(Shipment.brand)
     ).all()
     brand_counts = {k: v for k, v in brand_rows}
 
     # Uncertain & total idempotent writes
-    idem_total = db.execute(select(func.count(IdempotencyRecord.idempotency_key))).scalar_one()
+    idem_total = db.execute(
+        select(func.count(IdempotencyRecord.idempotency_key)).where(
+            IdempotencyRecord.company_id == company_id
+        )
+    ).scalar_one()
     uncertain_writes = db.execute(
-        select(func.count(IdempotencyRecord.idempotency_key)).where(IdempotencyRecord.status == "uncertain")
+        select(func.count(IdempotencyRecord.idempotency_key)).where(
+            IdempotencyRecord.company_id == company_id,
+            IdempotencyRecord.status == "uncertain",
+        )
     ).scalar_one()
 
     reattempts = outcome_counts.get("rescued_reattempt", 0)
@@ -311,6 +343,7 @@ def compute_metrics(db: Session) -> dict[str, Any]:
 def append_message(
     db: Session,
     *,
+    company_id: str,
     conversation_id: str,
     role: str,
     content: str,
@@ -319,6 +352,7 @@ def append_message(
     action: str | None = None,
 ) -> Message:
     msg = Message(
+        company_id=company_id,
         conversation_id=conversation_id,
         role=role,
         content=content,

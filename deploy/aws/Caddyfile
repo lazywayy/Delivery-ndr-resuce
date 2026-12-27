@@ -8,16 +8,10 @@
     handle /health {
         reverse_proxy api:8000
     }
-    handle /docs* {
-        reverse_proxy api:8000
-    }
-    handle /openapi.json {
-        reverse_proxy api:8000
-    }
     handle /chat* {
         reverse_proxy streamlit_chat:8501
     }
     handle {
-        reverse_proxy streamlit_ops:8502
+        reverse_proxy frontend:80
     }
 }

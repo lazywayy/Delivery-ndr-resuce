@@ -40,7 +40,13 @@ SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expi
 
 
 def init_db(target_engine=None) -> None:
-    """Create all tables if they do not exist."""
+    """Create development/test tables; production schema changes use Alembic."""
+    settings = get_settings()
+    if settings.app_env.strip().lower() == "production":
+        raise RuntimeError(
+            "Automatic create_all is disabled in production. "
+            "Apply reviewed Alembic migrations before starting the API."
+        )
     from backend.db import models  # noqa: F401
     Base.metadata.create_all(bind=target_engine or engine)
 

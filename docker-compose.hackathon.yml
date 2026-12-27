@@ -1,0 +1,5 @@
+services:
+  api:
+    environment:
+      APP_ENV: development
+      ENABLE_BACKGROUND_WORKERS: "false"

@@ -9,6 +9,8 @@ never written to DB or logs) AND local seeded sandbox mode.
 
 from __future__ import annotations
 
+import hmac
+
 import uuid
 
 from fastapi import APIRouter, Depends, Header, HTTPException
@@ -23,12 +25,114 @@ from backend.api.schemas import (
 )
 from backend.config import get_settings
 from backend.db.database import get_db
-from backend.db.models import Conversation, Message, NDREvent, Shipment
+from backend.db.models import Company, Conversation, Message, NDREvent, Shipment
+from backend.db.tenants import EVAL_COMPANY_ID, EVAL_COMPANY_NAME, EVAL_COMPANY_SLUG, DEV_COMPANY_ID
 from backend.db.repositories import record_audit
 from backend.integrations.tms_client import TMSClient, TMSError
-from backend.security.pii import tenant_key_vault
+from backend.security.pii import fingerprint_api_key, tenant_key_vault
 
 eval_router = APIRouter(prefix="/api/eval", tags=["evaluation"])
+
+
+def _ensure_eval_company(db: Session) -> None:
+    company = db.get(Company, EVAL_COMPANY_ID)
+    if company is None:
+        db.add(
+            Company(
+                id=EVAL_COMPANY_ID,
+                name=EVAL_COMPANY_NAME,
+                slug=EVAL_COMPANY_SLUG,
+                is_active=True,
+            )
+        )
+        db.flush()
+
+
+def _copy_local_shipment_to_eval(
+    db: Session,
+    awb: str,
+    ndr_id: str | None = None,
+) -> Shipment | None:
+    """Copy only evaluation-required shipment data and the selected NDR."""
+    _ensure_eval_company(db)
+
+    eval_shipment = db.execute(
+        select(Shipment).where(
+            Shipment.company_id == EVAL_COMPANY_ID,
+            Shipment.awb == awb,
+        )
+    ).scalar_one_or_none()
+
+    source = db.execute(
+        select(Shipment).where(
+            Shipment.company_id == DEV_COMPANY_ID,
+            Shipment.awb == awb,
+        )
+    ).scalar_one_or_none()
+
+    if eval_shipment is None:
+        if source is None:
+            return None
+
+        # Do not transfer customer identity, original address, pincode,
+        # or item details into the evaluation workspace.
+        eval_shipment = Shipment(
+            company_id=EVAL_COMPANY_ID,
+            awb=source.awb,
+            brand=source.brand,
+            status=source.status,
+            payment_mode=source.payment_mode,
+            cod_amount=source.cod_amount,
+            attempt_no=source.attempt_no,
+            customer_name="",
+            customer_phone="",
+            preferred_language=source.preferred_language,
+            address_line1="",
+            address_landmark="",
+            city=source.city,
+            pincode="",
+            items=[],
+        )
+        db.add(eval_shipment)
+        db.flush()
+    elif source is None:
+        # Preserve an existing evaluation shipment even if no local
+        # development source is available.
+        return eval_shipment
+
+    source_ndrs = db.execute(
+        select(NDREvent).where(
+            NDREvent.company_id == DEV_COMPANY_ID,
+            NDREvent.awb == awb,
+            *([NDREvent.ndr_id == ndr_id] if ndr_id else []),
+        )
+    ).scalars().all()
+
+    for event in source_ndrs:
+        existing = db.execute(
+            select(NDREvent).where(
+                NDREvent.company_id == EVAL_COMPANY_ID,
+                NDREvent.ndr_id == event.ndr_id,
+            )
+        ).scalar_one_or_none()
+
+        if existing is None:
+            db.add(
+                NDREvent(
+                    company_id=EVAL_COMPANY_ID,
+                    ndr_id=event.ndr_id,
+                    awb=event.awb,
+                    reason_code=event.reason_code,
+                    courier_remark=event.courier_remark,
+                    attempt_no=event.attempt_no,
+                    attempted_at=event.attempted_at,
+                    status=event.status,
+                    source="eval_local_copy",
+                )
+            )
+
+    db.flush()
+    return eval_shipment
 
 
 def _make_scoped_tms(db: Session, api_key: str | None = None) -> TMSClient:
@@ -39,7 +143,7 @@ def _make_scoped_tms(db: Session, api_key: str | None = None) -> TMSClient:
         scoped_settings = settings
 
     def _audit(method, path, status_code, req_body, resp_body, idem_key, duration_ms):
-        record_audit(db, method, path, status_code, req_body, resp_body, idem_key, duration_ms)
+        record_audit(db, EVAL_COMPANY_ID, method, path, status_code, req_body, resp_body, idem_key, duration_ms)
 
     return TMSClient(settings=scoped_settings, audit_callback=_audit, force_live=bool(api_key))
 
@@ -51,7 +155,10 @@ def _build_eval_response(
     action: str | None = None,
 ) -> EvalConversationResponse:
     msgs = db.execute(
-        select(Message).where(Message.conversation_id == conv.id).order_by(Message.id)
+        select(Message).where(
+            Message.company_id == EVAL_COMPANY_ID,
+            Message.conversation_id == conv.id,
+        ).order_by(Message.id)
     ).scalars().all()
     return EvalConversationResponse(
         id=conv.id,
@@ -96,9 +203,16 @@ def _sync_remote_shipment_and_ndr(
     ndr_id = ndr.get("ndr_id")
     lang = cust.get("preferred_language") or ndr.get("language") or remote_ship.get("language")
 
-    shipment = db.get(Shipment, awb)
+    _ensure_eval_company(db)
+    shipment = db.execute(
+        select(Shipment).where(
+            Shipment.company_id == EVAL_COMPANY_ID,
+            Shipment.awb == awb,
+        )
+    ).scalar_one_or_none()
     if not shipment:
         shipment = Shipment(
+            company_id=EVAL_COMPANY_ID,
             awb=awb,
             brand=remote_ship.get("brand") or ndr.get("brand") or "Unknown",
             status=remote_ship.get("status") or "ndr_open",
@@ -121,9 +235,18 @@ def _sync_remote_shipment_and_ndr(
         if lang:
             shipment.preferred_language = lang
 
-    if ndr_id and not db.get(NDREvent, ndr_id):
+    existing_ndr = None
+    if ndr_id:
+        existing_ndr = db.execute(
+            select(NDREvent).where(
+                NDREvent.company_id == EVAL_COMPANY_ID,
+                NDREvent.ndr_id == ndr_id,
+            )
+        ).scalar_one_or_none()
+    if ndr_id and existing_ndr is None:
         db.add(
             NDREvent(
+                company_id=EVAL_COMPANY_ID,
                 ndr_id=ndr_id,
                 awb=awb,
                 reason_code=reason_code,
@@ -149,6 +272,7 @@ def create_eval_conversation(
     eval_key = (body.tms_api_key or "").strip() or None
     tenant_key_hash: str | None = None
 
+    _ensure_eval_company(db)
     tms = _make_scoped_tms(db, api_key=eval_key)
 
     # If evaluator provides tms_api_key + awb, ALWAYS fetch real shipment/NDR from TMS first
@@ -161,7 +285,19 @@ def create_eval_conversation(
             raise HTTPException(status_code=502, detail=f"Failed to fetch shipment/NDR from TMS: {exc}") from exc
 
     if not awb and ndr_id:
-        ev = db.get(NDREvent, ndr_id)
+        ev = db.execute(
+            select(NDREvent).where(
+                NDREvent.company_id == EVAL_COMPANY_ID,
+                NDREvent.ndr_id == ndr_id,
+            )
+        ).scalar_one_or_none()
+        if ev is None:
+            ev = db.execute(
+                select(NDREvent).where(
+                    NDREvent.company_id == DEV_COMPANY_ID,
+                    NDREvent.ndr_id == ndr_id,
+                )
+            ).scalar_one_or_none()
         if ev:
             awb = ev.awb
             reason_code = reason_code or ev.reason_code
@@ -169,8 +305,18 @@ def create_eval_conversation(
     if not awb:
         if reason_code:
             ev = db.execute(
-                select(NDREvent).where(NDREvent.reason_code == reason_code).limit(1)
+                select(NDREvent).where(
+                    NDREvent.company_id == EVAL_COMPANY_ID,
+                    NDREvent.reason_code == reason_code,
+                ).limit(1)
             ).scalar_one_or_none()
+            if ev is None:
+                ev = db.execute(
+                    select(NDREvent).where(
+                        NDREvent.company_id == DEV_COMPANY_ID,
+                        NDREvent.reason_code == reason_code,
+                    ).limit(1)
+                ).scalar_one_or_none()
             if ev:
                 awb = ev.awb
                 ndr_id = ev.ndr_id
@@ -178,6 +324,7 @@ def create_eval_conversation(
             awb = f"DLVEVAL{uuid.uuid4().hex[:8].upper()}"
             db.add(
                 Shipment(
+                    company_id=EVAL_COMPANY_ID,
                     awb=awb,
                     brand=body.brand or "EvalBrand",
                     status="ndr_open",
@@ -194,11 +341,28 @@ def create_eval_conversation(
             )
             db.flush()
 
-    conv_id = body.conversation_id or f"CONV-{uuid.uuid4().hex[:10].upper()}"
-    if eval_key:
-        tenant_key_hash = tenant_key_vault.set_key(conv_id, eval_key)
+    if awb:
+        copied = _copy_local_shipment_to_eval(db, awb, ndr_id)
+        if copied is None and not eval_key:
+            raise HTTPException(status_code=404, detail="Shipment not found in evaluation workspace or local development data.")
 
-    orch = ConversationOrchestrator(db, tms)
+    conv_id = body.conversation_id or f"CONV-{uuid.uuid4().hex[:10].upper()}"
+
+    # Never allow an existing conversation ID to be reused.
+    if db.execute(
+        select(Conversation).where(
+            Conversation.company_id == EVAL_COMPANY_ID,
+            Conversation.id == conv_id,
+        )
+    ).scalar_one_or_none():
+        raise HTTPException(status_code=409, detail="Conversation ID already exists.")
+
+    if eval_key:
+        tenant_key_hash = tenant_key_vault.set_key_if_absent(conv_id, eval_key)
+        if tenant_key_hash is None:
+            raise HTTPException(status_code=409, detail="Conversation ID is already assigned.")
+
+    orch = ConversationOrchestrator(db, tms, company_id=EVAL_COMPANY_ID)
     try:
         conv, greeting = orch.start_conversation(
             awb=awb,
@@ -228,11 +392,42 @@ def post_eval_message(
     if not text:
         raise HTTPException(status_code=400, detail="Message text is required.")
 
-    # Resolve tenant-scoped TMS key: prefer explicit header, else in-memory vault for this conversation
-    scoped_key = (x_tms_api_key or "").strip() or tenant_key_vault.get_key(conversation_id)
+    # Evaluation endpoints must never access ordinary operations conversations.
+    conv = db.execute(
+        select(Conversation).where(
+            Conversation.company_id == EVAL_COMPANY_ID,
+            Conversation.id == conversation_id,
+            Conversation.is_eval.is_(True),
+        )
+    ).scalar_one_or_none()
+    if not conv:
+        raise HTTPException(status_code=404, detail="Evaluation conversation not found.")
+
+    supplied_key = (x_tms_api_key or "").strip()
+    vaulted_key = tenant_key_vault.get_key(conversation_id)
+
+    if conv.tenant_key_hash:
+        # Live evaluator conversation: require its own matching tenant key.
+        scoped_key = supplied_key or vaulted_key
+        if not scoped_key:
+            raise HTTPException(
+                status_code=401,
+                detail="Evaluation TMS key unavailable. Recreate the evaluation conversation.",
+            )
+        if not hmac.compare_digest(
+            fingerprint_api_key(scoped_key),
+            conv.tenant_key_hash,
+        ):
+            raise HTTPException(status_code=403, detail="TMS key does not belong to this conversation.")
+    else:
+        # Local evaluation conversations cannot be upgraded with arbitrary tenant keys.
+        if supplied_key:
+            raise HTTPException(status_code=403, detail="This conversation has no tenant TMS key.")
+        scoped_key = None
+
     tms = _make_scoped_tms(db, api_key=scoped_key)
 
-    orch = ConversationOrchestrator(db, tms)
+    orch = ConversationOrchestrator(db, tms, company_id=EVAL_COMPANY_ID)
     try:
         result = orch.handle_customer_message(conversation_id, text)
     except ValueError as exc:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Any
+from uuid import NAMESPACE_URL, uuid5
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
@@ -27,6 +28,7 @@ from backend.db.models import (
     TMSAuditLog,
     TimelineEvent,
 )
+from backend.db.tenants import DEV_COMPANY_ID
 from backend.db.repositories import (
     append_message,
     compute_metrics,
@@ -35,22 +37,28 @@ from backend.db.repositories import (
     record_timeline,
 )
 from backend.integrations.tms_client import TMSClient, TMSError
-from backend.security.auth import AuthContext, require_operator, verify_webhook_signature
+from backend.security.auth import AuthContext, require_admin, require_operator, verify_webhook_signature
 from backend.services.automation import ingest_ndr_event, process_due_reminders
 
 router = APIRouter(prefix="/api", tags=["ndr-rescue"])
 
 
-def get_tms(db: Session = Depends(get_db)) -> TMSClient:
+def get_tms(
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(require_operator),
+) -> TMSClient:
     def _audit(method, path, status_code, req_body, resp_body, idem_key, duration_ms):
-        record_audit(db, method, path, status_code, req_body, resp_body, idem_key, duration_ms)
+        record_audit(db, auth.company_id, method, path, status_code, req_body, resp_body, idem_key, duration_ms)
 
     return TMSClient(audit_callback=_audit)
 
 
 def _serialize_conv(conv: Conversation, db: Session) -> dict[str, Any]:
     msgs = db.execute(
-        select(Message).where(Message.conversation_id == conv.id).order_by(Message.id)
+        select(Message).where(
+            Message.company_id == conv.company_id,
+            Message.conversation_id == conv.id,
+        ).order_by(Message.id)
     ).scalars().all()
     return {
         "id": conv.id,
@@ -85,8 +93,11 @@ def _serialize_conv(conv: Conversation, db: Session) -> dict[str, Any]:
 
 
 @router.get("/metrics")
-def get_metrics(db: Session = Depends(get_db)) -> dict[str, Any]:
-    return compute_metrics(db)
+def get_metrics(
+    auth: AuthContext = Depends(require_operator),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    return compute_metrics(db, company_id=auth.company_id)
 
 
 @router.get("/shipments")
@@ -97,10 +108,12 @@ def get_shipments(
     reason_code: str | None = Query(default=None),
     limit: int = Query(default=50, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
+    auth: AuthContext = Depends(require_operator),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     items, total = list_shipments(
         db,
+        company_id=auth.company_id,
         search=search,
         status=status,
         brand=brand,
@@ -112,19 +125,38 @@ def get_shipments(
 
 
 @router.get("/shipments/{awb}")
-def get_shipment_detail(awb: str, db: Session = Depends(get_db)) -> dict[str, Any]:
-    s = db.get(Shipment, awb)
+def get_shipment_detail(
+    awb: str,
+    auth: AuthContext = Depends(require_operator),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    s = db.execute(
+        select(Shipment).where(
+            Shipment.company_id == auth.company_id,
+            Shipment.awb == awb,
+        )
+    ).scalar_one_or_none()
     if not s:
         raise HTTPException(status_code=404, detail=f"Shipment {awb} not found")
 
     ndrs = db.execute(
-        select(NDREvent).where(NDREvent.awb == awb).order_by(NDREvent.created_at.desc())
+        select(NDREvent).where(
+            NDREvent.company_id == auth.company_id,
+            NDREvent.awb == awb,
+        ).order_by(NDREvent.created_at.desc())
     ).scalars().all()
     timeline = db.execute(
-        select(TimelineEvent).where(TimelineEvent.awb == awb).order_by(TimelineEvent.id)
+        select(TimelineEvent).where(
+            TimelineEvent.company_id == auth.company_id,
+            TimelineEvent.awb == awb,
+        ).order_by(TimelineEvent.id)
     ).scalars().all()
     convs = db.execute(
-        select(Conversation).where(Conversation.awb == awb).order_by(Conversation.updated_at.desc())
+        select(Conversation).where(
+            Conversation.company_id == auth.company_id,
+            Conversation.awb == awb,
+            Conversation.is_eval.is_(False),
+        ).order_by(Conversation.updated_at.desc())
     ).scalars().all()
 
     return {
@@ -180,22 +212,27 @@ def get_shipment_detail(awb: str, db: Session = Depends(get_db)) -> dict[str, An
 def list_conversations(
     outcome: str | None = Query(default=None),
     limit: int = Query(default=50, ge=1, le=200),
+    auth: AuthContext = Depends(require_operator),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    stmt = select(Conversation).where(Conversation.is_eval.is_(False))
+    stmt = select(Conversation).where(
+        Conversation.company_id == auth.company_id,
+        Conversation.is_eval.is_(False),
+    )
     if outcome and outcome != "all":
         stmt = stmt.where(Conversation.outcome == outcome)
     rows = db.execute(stmt.order_by(Conversation.updated_at.desc()).limit(limit)).scalars().all()
     return {"items": [_serialize_conv(c, db) for c in rows], "total": len(rows)}
 
 
-@router.post("/conversations", status_code=201)
+@router.post("/conversations", status_code=201, dependencies=[Depends(require_operator)])
 def start_conversation(
     body: StartConversationRequest,
+    auth: AuthContext = Depends(require_operator),
     db: Session = Depends(get_db),
     tms: TMSClient = Depends(get_tms),
 ) -> dict[str, Any]:
-    orch = ConversationOrchestrator(db, tms)
+    orch = ConversationOrchestrator(db, tms, company_id=auth.company_id)
     try:
         conv, greeting = orch.start_conversation(
             awb=body.awb,
@@ -211,21 +248,32 @@ def start_conversation(
 
 
 @router.get("/conversations/{conversation_id}")
-def get_conversation(conversation_id: str, db: Session = Depends(get_db)) -> dict[str, Any]:
-    conv = db.get(Conversation, conversation_id)
+def get_conversation(
+    conversation_id: str,
+    auth: AuthContext = Depends(require_operator),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    conv = db.execute(
+        select(Conversation).where(
+            Conversation.company_id == auth.company_id,
+            Conversation.id == conversation_id,
+            Conversation.is_eval.is_(False),
+        )
+    ).scalar_one_or_none()
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found")
     return _serialize_conv(conv, db)
 
 
-@router.post("/conversations/{conversation_id}/messages")
+@router.post("/conversations/{conversation_id}/messages", dependencies=[Depends(require_operator)])
 def send_customer_message(
     conversation_id: str,
     body: CustomerMessageRequest,
+    auth: AuthContext = Depends(require_operator),
     db: Session = Depends(get_db),
     tms: TMSClient = Depends(get_tms),
 ) -> dict[str, Any]:
-    orch = ConversationOrchestrator(db, tms)
+    orch = ConversationOrchestrator(db, tms, company_id=auth.company_id)
     try:
         result = orch.handle_customer_message(conversation_id, body.message)
     except ValueError as exc:
@@ -237,13 +285,14 @@ def send_customer_message(
     return data
 
 
-@router.post("/conversations/{conversation_id}/reminder")
+@router.post("/conversations/{conversation_id}/reminder", dependencies=[Depends(require_operator)])
 def send_reminder(
     conversation_id: str,
+    auth: AuthContext = Depends(require_operator),
     db: Session = Depends(get_db),
     tms: TMSClient = Depends(get_tms),
 ) -> dict[str, Any]:
-    orch = ConversationOrchestrator(db, tms)
+    orch = ConversationOrchestrator(db, tms, company_id=auth.company_id)
     try:
         return orch.trigger_reminder(conversation_id)
     except ValueError as exc:
@@ -257,13 +306,20 @@ def toggle_takeover(
     auth: AuthContext = Depends(require_operator),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    conv = db.get(Conversation, conversation_id)
+    conv = db.execute(
+        select(Conversation).where(
+            Conversation.company_id == auth.company_id,
+            Conversation.id == conversation_id,
+            Conversation.is_eval.is_(False),
+        )
+    ).scalar_one_or_none()
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found")
     conv.human_takeover = body.enabled
     conv.operator_id = auth.operator_id if body.enabled else None
     record_timeline(
         db,
+        auth.company_id,
         conv.awb,
         "human_takeover_toggled",
         f"Human takeover {'enabled' if body.enabled else 'released'} by {auth.operator_id}.",
@@ -281,7 +337,13 @@ def send_operator_message(
     auth: AuthContext = Depends(require_operator),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    conv = db.get(Conversation, conversation_id)
+    conv = db.execute(
+        select(Conversation).where(
+            Conversation.company_id == auth.company_id,
+            Conversation.id == conversation_id,
+            Conversation.is_eval.is_(False),
+        )
+    ).scalar_one_or_none()
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found")
     if conv.opted_out:
@@ -292,6 +354,7 @@ def send_operator_message(
     conv.resolved_by = "human"
     append_message(
         db,
+        company_id=auth.company_id,
         conversation_id=conv.id,
         role="operator",
         content=body.message,
@@ -300,6 +363,7 @@ def send_operator_message(
     )
     record_timeline(
         db,
+        auth.company_id,
         conv.awb,
         "operator_message",
         f"Manual operator reply sent by {auth.operator_id}.",
@@ -318,16 +382,60 @@ def manual_action(
     db: Session = Depends(get_db),
     tms: TMSClient = Depends(get_tms),
 ) -> dict[str, Any]:
-    shipment = db.get(Shipment, awb)
+    allowed_actions = {"reattempt", "address_update", "prepaid", "rto", "opt_out"}
+    if body.action not in allowed_actions:
+        raise HTTPException(status_code=400, detail=f"Unsupported action: {body.action}")
+
+    shipment = db.execute(
+        select(Shipment).where(
+            Shipment.company_id == auth.company_id,
+            Shipment.awb == awb,
+        )
+    ).scalar_one_or_none()
     if not shipment:
         raise HTTPException(status_code=404, detail="Shipment not found")
-    tools = ResolutionTools(db, tms)
-    conv_id = f"OPS-{awb}"
+
+    # Stable per-company/per-shipment ID preserves logical idempotency across requests.
+    conv_id = "OPS-" + uuid5(
+        NAMESPACE_URL,
+        f"ndr-rescue:manual-operations:{auth.company_id}:{shipment.awb}",
+    ).hex
+
+    conv = db.execute(
+        select(Conversation).where(
+            Conversation.company_id == auth.company_id,
+            Conversation.id == conv_id,
+        )
+    ).scalar_one_or_none()
+
+    if conv is None:
+        conv = Conversation(
+            id=conv_id,
+            company_id=auth.company_id,
+            awb=shipment.awb,
+            ndr_id=None,
+            reason_code="operator_manual_action",
+            language="en",
+            state="operator_managed",
+            outcome="open",
+            is_eval=False,
+        )
+        db.add(conv)
+        db.flush()
+
+    tools = ResolutionTools(db, tms, company_id=auth.company_id)
 
     if body.action == "reattempt":
         if not body.date or not body.slot:
             raise HTTPException(status_code=400, detail="date and slot required")
-        res = tools.execute_reattempt(shipment=shipment, conversation_id=conv_id, target_date=body.date, slot=body.slot, note=f"Operator ({auth.operator_id}) manual reschedule", actor="operator")
+        res = tools.execute_reattempt(
+            shipment=shipment,
+            conversation_id=conv_id,
+            target_date=body.date,
+            slot=body.slot,
+            note=f"Operator ({auth.operator_id}) manual reschedule",
+            actor="operator",
+        )
     elif body.action == "address_update":
         res = tools.execute_address_update(
             shipment=shipment,
@@ -339,18 +447,28 @@ def manual_action(
             actor="operator",
         )
     elif body.action == "prepaid":
-        res = tools.execute_prepaid_switch(shipment=shipment, conversation_id=conv_id, actor="operator")
+        res = tools.execute_prepaid_switch(
+            shipment=shipment,
+            conversation_id=conv_id,
+            actor="operator",
+        )
     elif body.action == "rto":
-        res = tools.execute_rto(shipment=shipment, conversation_id=conv_id, reason=body.reason or "operator_rto", actor="operator")
-    elif body.action == "opt_out":
-        res = tools.execute_opt_out(shipment=shipment, conversation_id=conv_id, actor="operator")
+        res = tools.execute_rto(
+            shipment=shipment,
+            conversation_id=conv_id,
+            reason=body.reason or "operator_rto",
+            actor="operator",
+        )
     else:
-        raise HTTPException(status_code=400, detail=f"Unsupported action: {body.action}")
+        res = tools.execute_opt_out(
+            shipment=shipment,
+            conversation_id=conv_id,
+            actor="operator",
+        )
 
     if not res.get("ok"):
         raise HTTPException(status_code=400, detail=res.get("error", "Action failed"))
     return res
-
 
 @router.post("/webhooks/ndr", dependencies=[Depends(verify_webhook_signature)])
 def ndr_webhook(
@@ -360,30 +478,41 @@ def ndr_webhook(
 ) -> dict[str, Any]:
     """Automatic NDR event ingestion endpoint (supports authenticated TMS webhooks)."""
     data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
-    return ingest_ndr_event(db, tms, data, source="webhook", auto_start_conversation=True)
+    return ingest_ndr_event(
+        db,
+        tms,
+        data,
+        company_id=DEV_COMPANY_ID,
+        source="webhook",
+        auto_start_conversation=True,
+    )
 
 
 @router.post("/ops/run-reminders")
 def run_due_reminders(
-    _auth: AuthContext = Depends(require_operator),
+    auth: AuthContext = Depends(require_operator),
     db: Session = Depends(get_db),
     tms: TMSClient = Depends(get_tms),
 ) -> dict[str, Any]:
-    return process_due_reminders(db, tms)
+    return process_due_reminders(db, tms, company_id=auth.company_id)
 
 
 @router.post("/ops/reconcile")
 def reconcile_uncertain(
-    _auth: AuthContext = Depends(require_operator),
+    auth: AuthContext = Depends(require_admin),
     db: Session = Depends(get_db),
     tms: TMSClient = Depends(get_tms),
 ) -> dict[str, Any]:
-    results = ResolutionTools(db, tms).reconcile_all_uncertain()
+    results = ResolutionTools(db, tms, company_id=auth.company_id).reconcile_all_uncertain()
     return {"checked": len(results), "results": results}
 
 
 @router.get("/pincodes/{pincode}")
-def check_pincode(pincode: str, tms: TMSClient = Depends(get_tms)) -> dict[str, Any]:
+def check_pincode(
+    pincode: str,
+    _auth: AuthContext = Depends(require_operator),
+    tms: TMSClient = Depends(get_tms),
+) -> dict[str, Any]:
     try:
         return tms.check_pincode(pincode)
     except TMSError as exc:
@@ -391,8 +520,17 @@ def check_pincode(pincode: str, tms: TMSClient = Depends(get_tms)) -> dict[str, 
 
 
 @router.get("/audit-logs")
-def get_audit_logs(limit: int = Query(default=50, ge=1, le=200), db: Session = Depends(get_db)) -> dict[str, Any]:
-    rows = db.execute(select(TMSAuditLog).order_by(TMSAuditLog.id.desc()).limit(limit)).scalars().all()
+def get_audit_logs(
+    limit: int = Query(default=50, ge=1, le=200),
+    auth: AuthContext = Depends(require_operator),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    rows = db.execute(
+        select(TMSAuditLog)
+        .where(TMSAuditLog.company_id == auth.company_id)
+        .order_by(TMSAuditLog.id.desc())
+        .limit(limit)
+    ).scalars().all()
     return {
         "items": [
             {
@@ -412,8 +550,17 @@ def get_audit_logs(limit: int = Query(default=50, ge=1, le=200), db: Session = D
 
 
 @router.get("/idempotency-records")
-def get_idempotency_records(limit: int = Query(default=50, ge=1, le=200), db: Session = Depends(get_db)) -> dict[str, Any]:
-    rows = db.execute(select(IdempotencyRecord).order_by(IdempotencyRecord.created_at.desc()).limit(limit)).scalars().all()
+def get_idempotency_records(
+    limit: int = Query(default=50, ge=1, le=200),
+    auth: AuthContext = Depends(require_operator),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    rows = db.execute(
+        select(IdempotencyRecord)
+        .where(IdempotencyRecord.company_id == auth.company_id)
+        .order_by(IdempotencyRecord.created_at.desc())
+        .limit(limit)
+    ).scalars().all()
     return {
         "items": [
             {
@@ -430,13 +577,25 @@ def get_idempotency_records(limit: int = Query(default=50, ge=1, le=200), db: Se
 
 
 @router.get("/brands")
-def get_brands(db: Session = Depends(get_db)) -> dict[str, Any]:
-    rows = db.execute(select(Shipment.brand).distinct().order_by(Shipment.brand)).scalars().all()
+def get_brands(
+    auth: AuthContext = Depends(require_operator),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    rows = db.execute(
+        select(Shipment.brand)
+        .where(Shipment.company_id == auth.company_id)
+        .distinct()
+        .order_by(Shipment.brand)
+    ).scalars().all()
     return {"brands": list(rows)}
 
 
 @router.post("/tms/sync")
-def sync_from_tms(db: Session = Depends(get_db), tms: TMSClient = Depends(get_tms)) -> dict[str, Any]:
+def sync_from_tms(
+    auth: AuthContext = Depends(require_admin),
+    db: Session = Depends(get_db),
+    tms: TMSClient = Depends(get_tms),
+) -> dict[str, Any]:
     """Pull open NDR events from live TMS sandbox (paginated)."""
     if not tms.live_mode:
         return {"mode": "local_sandbox", "synced": 0, "detail": "Set TMS_API_KEY in .env to sync from live TMS sandbox."}
@@ -451,11 +610,18 @@ def sync_from_tms(db: Session = Depends(get_db), tms: TMSClient = Depends(get_tm
         awb = raw.get("awb")
         if not ndr_id or not awb:
             continue
-        if not db.get(Shipment, awb):
+        shipment = db.execute(
+            select(Shipment).where(
+                Shipment.company_id == auth.company_id,
+                Shipment.awb == awb,
+            )
+        ).scalar_one_or_none()
+        if not shipment:
             cust = raw.get("customer") or {}
             addr = raw.get("address") or {}
             db.add(
                 Shipment(
+                    company_id=auth.company_id,
                     awb=awb,
                     brand=raw.get("brand", "Unknown"),
                     status="ndr_open",
@@ -471,9 +637,16 @@ def sync_from_tms(db: Session = Depends(get_db), tms: TMSClient = Depends(get_tm
                     items=raw.get("items") or [],
                 )
             )
-        if not db.get(NDREvent, ndr_id):
+        existing_ndr = db.execute(
+            select(NDREvent).where(
+                NDREvent.company_id == auth.company_id,
+                NDREvent.ndr_id == ndr_id,
+            )
+        ).scalar_one_or_none()
+        if not existing_ndr:
             db.add(
                 NDREvent(
+                    company_id=auth.company_id,
                     ndr_id=ndr_id,
                     awb=awb,
                     reason_code=raw.get("reason_code", "CUSTOMER_NOT_REACHABLE"),

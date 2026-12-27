@@ -51,3 +51,9 @@ htmlcov/
 
 # Unverified pilot data
 pilot_pack/
+
+# Local security recovery copies
+*.pre_security
+*.pre_*
+*.pre_*
+*.backup_*

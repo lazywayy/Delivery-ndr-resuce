@@ -1,0 +1,39 @@
+# Python environments and caches
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Git and editor files
+.git/
+.vscode/
+.idea/
+
+# Environment files and secrets
+.env*
+*.pem
+*.key
+*.secret
+secrets/
+credentials.json
+
+# Local databases and logs
+*.db
+*.sqlite
+*.sqlite3
+*.log
+logs/
+
+# Tests and generated reports
+tests/
+.coverage
+htmlcov/
+dist/
+build/
+
+# Local recovery copies
+*.pre_security

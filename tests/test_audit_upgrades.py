@@ -12,9 +12,11 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from backend.agent.tools import ResolutionTools
+from backend.agent.orchestrator import ConversationOrchestrator
 from backend.config import Settings, get_settings
 from backend.db.database import Base, get_db
-from backend.db.models import Conversation, IdempotencyRecord, Shipment, TimelineEvent
+from backend.db.models import Company, Conversation, IdempotencyRecord, Shipment, TimelineEvent
+from backend.db.tenants import DEV_COMPANY_ID, DEV_COMPANY_NAME, DEV_COMPANY_SLUG
 from backend.integrations.tms_client import TMSClient
 from backend.main import create_app
 from backend.security.pii import mask_pii_text, tenant_key_vault
@@ -31,6 +33,16 @@ def isolated_env():
     )
     Base.metadata.create_all(bind=engine)
     TestingSession = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
+
+    with TestingSession() as db:
+        db.add(
+            Company(
+                id=DEV_COMPANY_ID,
+                name=DEV_COMPANY_NAME,
+                slug=DEV_COMPANY_SLUG,
+            )
+        )
+        db.commit()
 
     def override_get_db():
         db = TestingSession()
@@ -77,11 +89,20 @@ def test_lost_response_recovery_reconciles_without_duplicate_write(isolated_env)
     )
 
     with TestingSession() as db:
-        s = Shipment(awb="DLVLOST1", brand="boAt", status="ndr_open", payment_mode="COD", cod_amount=999, city="Delhi", pincode="110016")
-        db.add(s)
+        s = Shipment(company_id=DEV_COMPANY_ID, awb="DLVLOST1", brand="boAt", status="ndr_open", payment_mode="COD", cod_amount=999, city="Delhi", pincode="110016")
+        conversation = Conversation(
+            id="C-LOST-1",
+            company_id=DEV_COMPANY_ID,
+            awb="DLVLOST1",
+            reason_code="CUSTOMER_NOT_REACHABLE",
+            language="en",
+            state="awaiting_reply",
+            outcome="open",
+        )
+        db.add_all([s, conversation])
         db.commit()
 
-        tools = ResolutionTools(db, tms)
+        tools = ResolutionTools(db, tms, company_id=DEV_COMPANY_ID)
         res = tools.execute_reattempt(shipment=s, conversation_id="C-LOST-1", target_date="2026-12-28", slot="morning")
         assert res["ok"] is True
         assert res.get("reconciled") is True
@@ -124,11 +145,12 @@ def test_webhook_ingestion_dedup_and_opt_out(isolated_env):
 def test_due_reminders_send_once_then_escalate(isolated_env):
     _tc, TestingSession = isolated_env
     with TestingSession() as db:
-        db.add(Shipment(awb="DLVREM1", brand="Snitch", status="ndr_open", payment_mode="COD", cod_amount=499, city="Pune", pincode="411021"))
+        db.add(Shipment(company_id=DEV_COMPANY_ID, awb="DLVREM1", brand="Snitch", status="ndr_open", payment_mode="COD", cod_amount=499, city="Pune", pincode="411021"))
         past = datetime.now(timezone.utc) - timedelta(minutes=5)
         db.add(
             Conversation(
                 id="C-REM-1",
+                company_id=DEV_COMPANY_ID,
                 awb="DLVREM1",
                 reason_code="CUSTOMER_NOT_REACHABLE",
                 language="en",
@@ -140,7 +162,7 @@ def test_due_reminders_send_once_then_escalate(isolated_env):
         db.commit()
 
         tms = TMSClient(settings=Settings(tms_api_key=""))
-        r1 = process_due_reminders(db, tms)
+        r1 = process_due_reminders(db, tms, company_id=DEV_COMPANY_ID)
         assert r1["reminded"] == 1
         assert r1["escalated"] == 0
 
@@ -148,7 +170,7 @@ def test_due_reminders_send_once_then_escalate(isolated_env):
         conv = db.get(Conversation, "C-REM-1")
         conv.next_reminder_at = past
         db.commit()
-        r2 = process_due_reminders(db, tms)
+        r2 = process_due_reminders(db, tms, company_id=DEV_COMPANY_ID)
         assert r2["reminded"] == 0
         assert r2["escalated"] == 1
 
@@ -161,8 +183,8 @@ def test_due_reminders_send_once_then_escalate(isolated_env):
 def test_operator_auth_enforced_when_configured(isolated_env, monkeypatch):
     tc, TestingSession = isolated_env
     with TestingSession() as db:
-        db.add(Shipment(awb="DLVAUTH1", brand="Plum", status="ndr_open", payment_mode="COD", cod_amount=300, city="Jaipur", pincode="302001"))
-        db.add(Conversation(id="C-AUTH-1", awb="DLVAUTH1", reason_code="CUSTOMER_NOT_REACHABLE", language="en", state="awaiting_reply", outcome="open"))
+        db.add(Shipment(company_id=DEV_COMPANY_ID, awb="DLVAUTH1", brand="Plum", status="ndr_open", payment_mode="COD", cod_amount=300, city="Jaipur", pincode="302001"))
+        db.add(Conversation(id="C-AUTH-1", company_id=DEV_COMPANY_ID, awb="DLVAUTH1", reason_code="CUSTOMER_NOT_REACHABLE", language="en", state="awaiting_reply", outcome="open"))
         db.commit()
 
     monkeypatch.setenv("OPS_AUTH_ENABLED", "true")
@@ -203,3 +225,76 @@ def test_request_size_limit_rejects_oversized_body(isolated_env):
     big = "x" * 2_000_000
     resp = tc.post("/api/eval/conversations", content=big, headers={"Content-Type": "application/json"})
     assert resp.status_code == 413
+
+
+def test_stop_suppresses_shipment_even_when_carrier_update_is_unverified(
+    isolated_env, monkeypatch
+):
+    _tc, TestingSession = isolated_env
+
+    with TestingSession() as db:
+        shipment = Shipment(
+            company_id=DEV_COMPANY_ID,
+            awb="DLVSTOP1",
+            brand="Plum",
+            status="ndr_open",
+            payment_mode="COD",
+            cod_amount=499,
+            city="Mumbai",
+            pincode="400013",
+        )
+        conversation = Conversation(
+            id="C-STOP-1",
+            company_id=DEV_COMPANY_ID,
+            awb="DLVSTOP1",
+            reason_code="CUSTOMER_NOT_REACHABLE",
+            language="en",
+            state="awaiting_reply",
+            outcome="open",
+        )
+        db.add_all([shipment, conversation])
+        db.commit()
+
+        # Simulate a carrier write that cannot be verified.
+        def unverified_opt_out(self, *, shipment, conversation_id, actor="customer"):
+            return {
+                "ok": False,
+                "uncertain": True,
+                "verified": False,
+                "error": "carrier update not verified",
+            }
+
+        monkeypatch.setattr(
+            ResolutionTools, "execute_opt_out", unverified_opt_out
+        )
+
+        orchestrator = ConversationOrchestrator(
+            db=db,
+            tms=TMSClient(settings=Settings(tms_api_key="")),
+            settings=Settings(tms_api_key=""),
+            company_id=DEV_COMPANY_ID,
+        )
+
+        result = orchestrator.handle_customer_message("C-STOP-1", "STOP")
+
+        db.refresh(shipment)
+        db.refresh(conversation)
+
+        assert result["action"] == "opt_out"
+        assert result["suppressed"] is False
+        assert "awaiting verification" in result["reply"].lower()
+
+        # Local suppression must persist even though the carrier update failed.
+        assert shipment.opted_out is True
+        assert conversation.opted_out is True
+        assert conversation.state == "closed"
+        assert conversation.outcome == "opt_out"
+        assert conversation.next_reminder_at is None
+
+        # Subsequent customer messages must not receive automated replies.
+        follow_up = orchestrator.handle_customer_message("C-STOP-1", "Hello?")
+        assert follow_up["reply"] == ""
+        assert follow_up["suppressed"] is True
+
+        db.refresh(shipment)
+        assert shipment.opted_out is True

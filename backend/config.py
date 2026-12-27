@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -26,7 +27,7 @@ class Settings(BaseSettings):
     api_port: int = 8000
     api_base_url: str = "http://localhost:8000"
     cors_allowed_origins: str = "http://localhost:8501,http://localhost:8502"
-    max_request_size_bytes: int = 1_048_576  # 1 MB
+    max_request_size_bytes: int = 1_048_576
     public_rate_limit_per_min: int = 120
 
     # Operator & Webhook Auth
@@ -45,7 +46,7 @@ class Settings(BaseSettings):
     tms_timeout_seconds: float = 15.0
     tms_max_retries: int = 5
 
-    # LLM Provider (openai | gemini | none)
+    # LLM Provider
     llm_provider: str = "none"
     llm_api_key: str = ""
     llm_model: str = "gpt-4o-mini"
@@ -63,7 +64,7 @@ class Settings(BaseSettings):
     shipment_cache_ttl_seconds: int = 60
     default_currency: str = "INR"
     messaging_cost_per_conv_inr: float = 0.35
-    rto_avoided_cost_inr: float = 175.0  # midpoint of INR 150-200 from client brief
+    rto_avoided_cost_inr: float = 175.0
     pilot_pack_dir: str = str(BASE_DIR / "pilot_pack")
 
     @property
@@ -80,12 +81,31 @@ class Settings(BaseSettings):
 
     @property
     def auth_required(self) -> bool:
-        return bool(self.ops_auth_enabled or (self.operator_api_key or "").strip() or (self.admin_api_key or "").strip())
+        return bool(
+            self.ops_auth_enabled
+            or (self.operator_api_key or "").strip()
+            or (self.admin_api_key or "").strip()
+        )
 
     @property
     def allowed_origins_list(self) -> list[str]:
-        return [o.strip() for o in (self.cors_allowed_origins or "").split(",") if o.strip()]
+        return [
+            origin.strip()
+            for origin in (self.cors_allowed_origins or "").split(",")
+            if origin.strip()
+        ]
 
+
+def validate_production_settings(settings: Settings) -> None:
+    """Fail closed until tenant-aware production security is implemented."""
+    if settings.app_env.strip().lower() != "production":
+        return
+
+    raise RuntimeError(
+        "Production deployment is blocked: tenant-aware employee/session "
+        "authentication, per-company webhook credentials, and per-company "
+        "TMS integration must be implemented before production is enabled."
+    )
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:

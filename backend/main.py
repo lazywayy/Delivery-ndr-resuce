@@ -10,9 +10,8 @@ from fastapi.responses import JSONResponse
 
 from backend.api.eval_routes import eval_router
 from backend.api.routes import router
-from backend.config import get_settings
+from backend.config import get_settings, validate_production_settings
 from backend.db.database import SessionLocal, init_db
-from backend.db.seed import seed_from_pilot_pack
 from backend.logging_config import configure_logging
 from backend.services.automation import BackgroundWorker
 
@@ -24,8 +23,6 @@ async def lifespan(_app: FastAPI):
     settings = get_settings()
     configure_logging(settings.log_level)
     init_db()
-    with SessionLocal() as db:
-        seed_from_pilot_pack(db)
     _bg_worker.start()
     try:
         yield
@@ -35,10 +32,17 @@ async def lifespan(_app: FastAPI):
 
 def create_app() -> FastAPI:
     settings = get_settings()
+    validate_production_settings(settings)
+
+    production = settings.app_env.strip().lower() == "production"
+
     app = FastAPI(
         title="Dellivery AI NDR Rescue API",
         version="1.1.0",
-        description="End-to-end AI-powered COD Non-Delivery Report rescue system with multilingual chat, idempotent TMS integration, safety guardrails, operator auth, automated reminders, and operations APIs.",
+        description="End-to-end AI-powered COD Non-Delivery Report rescue system.",
+        docs_url=None if production else "/docs",
+        redoc_url=None if production else "/redoc",
+        openapi_url=None if production else "/openapi.json",
         lifespan=lifespan,
     )
 
@@ -60,6 +64,9 @@ def create_app() -> FastAPI:
 
     @app.get("/health", tags=["health"])
     def health() -> dict[str, str | bool]:
+        if production:
+            return {"status": "ok"}
+
         return {
             "status": "ok",
             "environment": settings.app_env,

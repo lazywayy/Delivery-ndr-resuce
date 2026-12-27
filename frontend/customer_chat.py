@@ -43,14 +43,32 @@ st.markdown(
 )
 
 
+def _headers() -> dict[str, str]:
+    key = st.session_state.get("operator_key", "")
+    headers = {}
+    if key:
+        headers["X-Operator-Key"] = key
+    return headers
+
+
 def api_get(path: str, params: dict | None = None):
-    resp = httpx.get(f"{API_BASE_URL}{path}", params=params, timeout=15.0)
+    resp = httpx.get(
+        f"{API_BASE_URL}{path}",
+        params=params,
+        headers=_headers(),
+        timeout=15.0,
+    )
     resp.raise_for_status()
     return resp.json()
 
 
 def api_post(path: str, payload: dict | None = None):
-    resp = httpx.post(f"{API_BASE_URL}{path}", json=payload or {}, timeout=15.0)
+    resp = httpx.post(
+        f"{API_BASE_URL}{path}",
+        json=payload or {},
+        headers=_headers(),
+        timeout=15.0,
+    )
     resp.raise_for_status()
     return resp.json()
 
@@ -67,7 +85,13 @@ st.markdown(
 
 # Sidebar controls
 with st.sidebar:
-    st.header("Start NDR Chat")
+    st.header("Internal Chat Simulator")
+    st.text_input(
+        "Operator/Admin API Key",
+        type="password",
+        key="operator_key",
+        help="Enter the authorized API key to access shipment and conversation data.",
+    )
     try:
         health = api_get("/health")
         st.caption(f"API: `{health.get('status')}` | TMS: `{health.get('tms_mode')}` | LLM: `{health.get('llm_provider')}`")

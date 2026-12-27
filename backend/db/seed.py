@@ -13,16 +13,35 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from backend.config import get_settings
-from backend.db.models import NDREvent, Shipment, TimelineEvent
+from backend.db.models import Company, NDREvent, Shipment, TimelineEvent
+from backend.db.tenants import DEV_COMPANY_ID, DEV_COMPANY_NAME, DEV_COMPANY_SLUG
 
 logger = logging.getLogger(__name__)
 
 
 def seed_from_pilot_pack(db: Session, *, max_events: int | None = None) -> int:
     """Seed shipments and NDR events idempotently from pilot_pack/ndr_events.jsonl."""
-    existing = db.execute(select(func.count(NDREvent.ndr_id))).scalar_one()
+    company = db.get(Company, DEV_COMPANY_ID)
+    if company is None:
+        company = Company(
+            id=DEV_COMPANY_ID,
+            slug=DEV_COMPANY_SLUG,
+            name=DEV_COMPANY_NAME,
+            is_active=True,
+        )
+        db.add(company)
+        db.flush()
+
+    existing = db.execute(
+        select(func.count(NDREvent.ndr_id)).where(
+            NDREvent.company_id == DEV_COMPANY_ID
+        )
+    ).scalar_one()
     if existing > 0:
-        logger.info("Database already contains %d NDR events; skipping seed.", existing)
+        logger.info(
+            "Development workspace already contains %d NDR events; skipping seed.",
+            existing,
+        )
         return 0
 
     settings = get_settings()
@@ -45,9 +64,15 @@ def seed_from_pilot_pack(db: Session, *, max_events: int | None = None) -> int:
             customer = raw.get("customer") or {}
             address = raw.get("address") or {}
 
-            if not db.get(Shipment, awb):
-                db.add(
-                    Shipment(
+            shipment = db.execute(
+                select(Shipment).where(
+                    Shipment.company_id == DEV_COMPANY_ID,
+                    Shipment.awb == awb,
+                )
+            ).scalar_one_or_none()
+            if shipment is None:
+                shipment = Shipment(
+                        company_id=DEV_COMPANY_ID,
                         awb=awb,
                         brand=raw.get("brand", "Unknown"),
                         status="ndr_open",
@@ -63,11 +88,20 @@ def seed_from_pilot_pack(db: Session, *, max_events: int | None = None) -> int:
                         pincode=str(address.get("pincode", "")),
                         items=raw.get("items") or [],
                     )
-                )
+                db.add(shipment)
+                db.flush()
 
-            if not db.get(NDREvent, ndr_id):
+            existing_ndr = db.execute(
+                select(NDREvent).where(
+                    NDREvent.company_id == DEV_COMPANY_ID,
+                    NDREvent.ndr_id == ndr_id,
+                )
+            ).scalar_one_or_none()
+
+            if existing_ndr is None:
                 db.add(
                     NDREvent(
+                        company_id=DEV_COMPANY_ID,
                         ndr_id=ndr_id,
                         awb=awb,
                         reason_code=raw["reason_code"],
@@ -80,6 +114,7 @@ def seed_from_pilot_pack(db: Session, *, max_events: int | None = None) -> int:
                 )
                 db.add(
                     TimelineEvent(
+                        company_id=DEV_COMPANY_ID,
                         awb=awb,
                         event_type="ndr_created",
                         detail=f"{raw['reason_code']}: {raw.get('courier_remark', '')}".strip(),

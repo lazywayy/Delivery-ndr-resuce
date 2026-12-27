@@ -18,6 +18,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from backend.agent.language import (
@@ -49,12 +50,17 @@ class ConversationOrchestrator:
         tms: TMSClient,
         settings: Settings | None = None,
         llm: LLMClient | None = None,
+        *,
+        company_id: str,
     ) -> None:
+        if not company_id or not company_id.strip():
+            raise ValueError("A valid company_id is required.")
         self.db = db
         self.tms = tms
+        self.company_id = company_id
         self.settings = settings or get_settings()
         self.llm = llm or LLMClient(self.settings)
-        self.tools = ResolutionTools(db, tms)
+        self.tools = ResolutionTools(db, tms, company_id=company_id)
 
     def start_conversation(
         self,
@@ -67,13 +73,24 @@ class ConversationOrchestrator:
         conversation_id: str | None = None,
         tenant_key_hash: str | None = None,
     ) -> tuple[Conversation, str]:
-        shipment = self.db.get(Shipment, awb)
+        shipment = self.db.execute(
+            select(Shipment).where(
+                Shipment.company_id == self.company_id,
+                Shipment.awb == awb,
+            )
+        ).scalar_one_or_none()
         if not shipment:
             raise ValueError(f"Shipment {awb} not found.")
 
         resolved_reason = reason_code
         if not resolved_reason and ndr_id:
-            ev = self.db.get(NDREvent, ndr_id)
+            ev = self.db.execute(
+                select(NDREvent).where(
+                    NDREvent.company_id == self.company_id,
+                    NDREvent.ndr_id == ndr_id,
+                    NDREvent.awb == shipment.awb,
+                )
+            ).scalar_one_or_none()
             if ev:
                 resolved_reason = ev.reason_code
         if not resolved_reason:
@@ -86,6 +103,7 @@ class ConversationOrchestrator:
 
         conv = Conversation(
             id=conv_id,
+            company_id=self.company_id,
             awb=shipment.awb,
             ndr_id=ndr_id,
             reason_code=resolved_reason,
@@ -107,9 +125,9 @@ class ConversationOrchestrator:
                 resolved_reason, lang, shipment.brand, shipment.awb, shipment.cod_amount
             )
         )
-        append_message(self.db, conversation_id=conv.id, role="assistant", content=greeting, language=lang, intent="greeting")
+        append_message(self.db, company_id=self.company_id, conversation_id=conv.id, role="assistant", content=greeting, language=lang, intent="greeting")
         record_timeline(
-            self.db,
+            self.db, self.company_id,
             shipment.awb,
             "conversation_started",
             f"AI outreach started ({resolved_reason}, lang={lang}).",
@@ -121,7 +139,12 @@ class ConversationOrchestrator:
 
     def trigger_reminder(self, conversation_id: str) -> dict[str, Any]:
         """Send at most 1 reminder; after that hand over to ops."""
-        conv = self.db.get(Conversation, conversation_id)
+        conv = self.db.execute(
+            select(Conversation).where(
+                Conversation.company_id == self.company_id,
+                Conversation.id == conversation_id,
+            )
+        ).scalar_one_or_none()
         if not conv:
             raise ValueError(f"Conversation {conversation_id} not found.")
         if conv.opted_out:
@@ -129,7 +152,12 @@ class ConversationOrchestrator:
         if conv.human_takeover or conv.state == "closed":
             return {"status": "skipped", "message": None, "outcome": conv.outcome}
 
-        shipment = self.db.get(Shipment, conv.awb)
+        shipment = self.db.execute(
+            select(Shipment).where(
+                Shipment.company_id == self.company_id,
+                Shipment.awb == conv.awb,
+            )
+        ).scalar_one_or_none()
         brand = shipment.brand if shipment else "Dellivery"
 
         if conv.reminder_count < self.settings.max_reminders:
@@ -139,11 +167,11 @@ class ConversationOrchestrator:
             conv.next_reminder_at = now + timedelta(minutes=max(1, self.settings.reminder_delay_minutes))
             text = sanitize_outbound_message(reminder_message(conv.language, brand, conv.awb))
             append_message(
-                self.db, conversation_id=conv.id, role="assistant", content=text,
+                self.db, company_id=self.company_id, conversation_id=conv.id, role="assistant", content=text,
                 language=conv.language, intent="reminder", action="reminder",
             )
             conv.last_action = "reminder"
-            record_timeline(self.db, conv.awb, "reminder_sent", f"Reminder #{conv.reminder_count} sent.", actor="ai")
+            record_timeline(self.db, self.company_id, conv.awb, "reminder_sent", f"Reminder #{conv.reminder_count} sent.", actor="ai")
             self.db.commit()
             return {"status": "reminder_sent", "reminder_count": conv.reminder_count, "message": text, "outcome": conv.outcome}
 
@@ -155,28 +183,38 @@ class ConversationOrchestrator:
         conv.next_reminder_at = None
         conv.resolved_by = "system"
         conv.resolved_at = datetime.now(timezone.utc)
-        record_timeline(self.db, conv.awb, "handed_to_ops", "No reply after 1 reminder; handed to ops desk.", actor="system")
+        record_timeline(self.db, self.company_id, conv.awb, "handed_to_ops", "No reply after 1 reminder; handed to ops desk.", actor="system")
         self.db.commit()
         return {"status": "handed_to_ops", "reminder_count": conv.reminder_count, "message": None, "outcome": conv.outcome}
 
     def handle_customer_message(self, conversation_id: str, text: str) -> dict[str, Any]:
-        conv = self.db.get(Conversation, conversation_id)
+        conv = self.db.execute(
+            select(Conversation).where(
+                Conversation.company_id == self.company_id,
+                Conversation.id == conversation_id,
+            )
+        ).scalar_one_or_none()
         if not conv:
             raise ValueError(f"Conversation {conversation_id} not found.")
-        shipment = self.db.get(Shipment, conv.awb)
+        shipment = self.db.execute(
+            select(Shipment).where(
+                Shipment.company_id == self.company_id,
+                Shipment.awb == conv.awb,
+            )
+        ).scalar_one_or_none()
         if not shipment:
             raise ValueError(f"Shipment {conv.awb} not found.")
 
         # If opted out, never send another automated reply
         if conv.opted_out:
-            append_message(self.db, conversation_id=conv.id, role="customer", content=text, language=conv.language)
+            append_message(self.db, company_id=self.company_id, conversation_id=conv.id, role="customer", content=text, language=conv.language)
             self.db.commit()
             return {"conversation": conv, "reply": "", "action": "opt_out", "suppressed": True}
 
         # If under human takeover, record message and pause AI
         if conv.human_takeover:
             detected_lang = detect_language(text, fallback=conv.language)
-            append_message(self.db, conversation_id=conv.id, role="customer", content=text, language=detected_lang)
+            append_message(self.db, company_id=self.company_id, conversation_id=conv.id, role="customer", content=text, language=detected_lang)
             self.db.commit()
             return {"conversation": conv, "reply": "", "action": "human_takeover", "suppressed": True}
 
@@ -213,7 +251,7 @@ class ConversationOrchestrator:
                 ext.reason = llm_res.data.get("reason", ext.reason)
 
         append_message(
-            self.db, conversation_id=conv.id, role="customer", content=text,
+            self.db, company_id=self.company_id, conversation_id=conv.id, role="customer", content=text,
             language=lang, intent=ext.intent,
         )
 
@@ -222,16 +260,31 @@ class ConversationOrchestrator:
 
         # ── 1. STOP opt-out ───────────────────────────────────────────────────
         if ext.intent == "opt_out":
-            self.tools.execute_opt_out(shipment=shipment, conversation_id=conv.id)
+            # Honour STOP locally before attempting the carrier write.
+            # Local suppression must not depend on carrier availability.
+            shipment.opted_out = True
             conv.opted_out = True
+
+            res = self.tools.execute_opt_out(
+                shipment=shipment, conversation_id=conv.id
+            )
             conv.state = "closed"
             conv.outcome = "opt_out"
             conv.last_action = "opt_out"
             conv.pending_action = None
             conv.next_reminder_at = None
-            conv.resolved_by = "ai"
+            conv.resolved_by = "customer"
             conv.resolved_at = datetime.now(timezone.utc)
+
             reply = opt_out_confirmation(lang)
+            if not res.get("ok"):
+                pending_sync = {
+                    "en": " Your request is recorded here and automated messages from us are stopped. The carrier-side update is still awaiting verification.",
+                    "hinglish": " Aapki request yahan record kar di gayi hai aur hamare automated messages band hain. Carrier-side update ki verification abhi pending hai.",
+                    "hi": " आपका अनुरोध यहाँ दर्ज कर लिया गया है और हमारी ओर से स्वचालित संदेश रोक दिए गए हैं। कूरियर सिस्टम में अपडेट की पुष्टि अभी बाकी है।",
+                    "ta": " உங்கள் கோரிக்கை இங்கே பதிவு செய்யப்பட்டுள்ளது; எங்களிடமிருந்து தானியங்கி செய்திகள் நிறுத்தப்பட்டுள்ளன. கூரியர் அமைப்பின் புதுப்பிப்பு இன்னும் சரிபார்க்கப்படவில்லை.",
+                }
+                reply += pending_sync.get(lang, pending_sync["en"])
             action_taken = "opt_out"
 
         # ── 2. Abusive -> polite close (zero write-back) ──────────────────────
@@ -244,7 +297,7 @@ class ConversationOrchestrator:
             conv.human_takeover = True
             conv.resolved_by = "ai"
             conv.resolved_at = datetime.now(timezone.utc)
-            record_timeline(self.db, shipment.awb, "closed_politely", "Conversation closed politely due to hostile message.", actor="ai")
+            record_timeline(self.db, self.company_id, shipment.awb, "closed_politely", "Conversation closed politely due to hostile message.", actor="ai")
             reply = abuse_close_message(lang, self.settings.ops_contact_phone)
             action_taken = "close_politely"
 
@@ -490,7 +543,7 @@ class ConversationOrchestrator:
 
         reply = sanitize_outbound_message(reply)
         append_message(
-            self.db, conversation_id=conv.id, role="assistant", content=reply,
+            self.db, company_id=self.company_id, conversation_id=conv.id, role="assistant", content=reply,
             language=lang, intent=action_taken, action=conv.last_action,
         )
         self.db.commit()

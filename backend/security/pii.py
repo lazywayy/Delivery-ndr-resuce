@@ -139,6 +139,17 @@ class TenantKeyVault:
             self._keys[conversation_id] = clean
         return fingerprint_api_key(clean)
 
+    def set_key_if_absent(self, conversation_id: str, api_key: str) -> str | None:
+        """Store a key only if this conversation has no key already."""
+        clean = (api_key or "").strip()
+        if not clean:
+            return None
+        with self._lock:
+            if conversation_id in self._keys:
+                return None
+            self._keys[conversation_id] = clean
+        return fingerprint_api_key(clean)
+
     def get_key(self, conversation_id: str) -> str | None:
         with self._lock:
             return self._keys.get(conversation_id)

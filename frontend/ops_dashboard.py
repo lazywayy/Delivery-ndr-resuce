@@ -49,7 +49,7 @@ st.title("📦 Dellivery NDR Rescue — Operations Console")
 with st.sidebar:
     st.header("Operator Session")
     st.session_state["operator_id"] = st.text_input("Operator ID", value=st.session_state.get("operator_id", "fatima-desk"))
-    st.session_state["operator_key"] = st.text_input("Operator API Key (if auth enabled)", type="password", value=st.session_state.get("operator_key", ""))
+    st.session_state["operator_key"] = st.text_input("Operator/Admin API Key", type="password", value=st.session_state.get("operator_key", ""))
     if st.button("Run Due Reminders", use_container_width=True):
         try:
             r = api_post("/api/ops/run-reminders")
